@@ -5,7 +5,7 @@ const CryptoJS = require("crypto-js");
 const he = require("he");
 
 const PLATFORM = "bilibili-bilimusic";
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
 const API_BASE = "https://api.bilibili.com";
 const NETEASE_API_BASE = "https://music.163.com";
 const USER_AGENT =
@@ -22,6 +22,7 @@ const METADATA_TTL = 6 * 60 * 60 * 1000;
 const MAX_METADATA_CACHE_ENTRIES = 300;
 const COMMENT_CACHE_TTL = 10 * 60 * 1000;
 const PLAYLIST_SEARCH_TTL = 10 * 60 * 1000;
+const RECOMMEND_CACHE_TTL = 15 * 60 * 1000;
 const MAX_COLLECTION_UPS = 4;
 const MAX_REAL_COLLECTION_RESULTS = 8;
 const METADATA_MATCH_THRESHOLD = 5;
@@ -66,6 +67,66 @@ const commentPageCache = new Map();
 const commentOffsets = new Map();
 const upCollectionsCache = new Map();
 const derivedPlaylistCache = new Map();
+const recommendPlaylistCache = new Map();
+
+const RECOMMEND_TAG_DEFINITIONS = [
+  {
+    id: "hot_music",
+    title: "热门音乐",
+    query: "音乐",
+    order: "click",
+    pinned: true,
+  },
+  {
+    id: "new_music",
+    title: "新歌速递",
+    query: "新歌",
+    order: "pubdate",
+    pinned: true,
+  },
+  {
+    id: "chinese_pop",
+    title: "华语流行",
+    query: "华语流行 音乐",
+    group: "曲风",
+  },
+  {
+    id: "anime_music",
+    title: "二次元",
+    query: "二次元 音乐",
+    group: "曲风",
+  },
+  {
+    id: "instrumental",
+    title: "纯音乐",
+    query: "纯音乐",
+    group: "曲风",
+  },
+  {
+    id: "guofeng",
+    title: "古风",
+    query: "古风 音乐",
+    group: "曲风",
+  },
+  {
+    id: "live_music",
+    title: "现场",
+    query: "现场 音乐",
+    group: "场景",
+  },
+  {
+    id: "cover_music",
+    title: "翻唱",
+    query: "翻唱 音乐",
+    group: "场景",
+  },
+  {
+    id: "up_collections",
+    title: "UP主精选合集",
+    query: "音乐合集",
+    group: "合集",
+  },
+];
 
 function pluginError(message, options = {}) {
   const error = new Error(message);
@@ -883,7 +944,12 @@ function toArtistItem(result) {
   };
 }
 
-async function fetchSearchData(keyword, page, searchType) {
+async function fetchSearchData(
+  keyword,
+  page,
+  searchType,
+  orderOverride = "",
+) {
   const params = {
     search_type: searchType,
     keyword,
@@ -892,7 +958,7 @@ async function fetchSearchData(keyword, page, searchType) {
     platform: "pc",
   };
   if (searchType === "video") {
-    params.order = searchOrderValue();
+    params.order = orderOverride || searchOrderValue();
     if (searchMusicOnlyValue()) {
       params.tids = 3;
     }
@@ -947,12 +1013,15 @@ async function search(keyword, page, type) {
   return { isEnd: true, data: [] };
 }
 
-function derivedPlaylistId(keyword, ownerKey = "all") {
-  return `derived:${encodeURIComponent(cleanText(keyword))}:${ownerKey}`;
+function derivedPlaylistId(keyword, ownerKey = "all", order = "") {
+  const suffix = order ? `:${order}` : "";
+  return `derived:${encodeURIComponent(cleanText(keyword))}:${ownerKey}${suffix}`;
 }
 
 function parseDerivedPlaylistId(value) {
-  const match = String(value || "").match(/^derived:([^:]+):(all|up-\d+)$/);
+  const match = String(value || "").match(
+    /^derived:([^:]+):(all|up-\d+)(?::([a-z]+))?$/,
+  );
   if (!match) {
     return null;
   }
@@ -960,13 +1029,14 @@ function parseDerivedPlaylistId(value) {
     return {
       keyword: decodeURIComponent(match[1]),
       ownerKey: match[2],
+      order: match[3] || "",
     };
   } catch (_) {
     return null;
   }
 }
 
-function buildDerivedPlaylistItems(keyword, tracks) {
+function buildDerivedPlaylistItems(keyword, tracks, order = "") {
   const groups = new Map();
   tracks.forEach((track) => {
     const mid = positiveInteger(track?.ownerMid);
@@ -984,7 +1054,7 @@ function buildDerivedPlaylistItems(keyword, tracks) {
     .sort((left, right) => right[1].length - left[1].length)
     .slice(0, 8)
     .map(([mid, items]) => ({
-      id: derivedPlaylistId(keyword, `up-${mid}`),
+      id: derivedPlaylistId(keyword, `up-${mid}`, order),
       title: `${items[0].artist} · ${keyword}`,
       artist: items[0].artist,
       artwork: items[0].artwork,
@@ -994,11 +1064,12 @@ function buildDerivedPlaylistItems(keyword, tracks) {
       derivedOwnerKey: `up-${mid}`,
       ownerMid: mid,
       keyword,
+      searchOrder: order || undefined,
     }));
 
   if (tracks.length > 0) {
     result.push({
-      id: derivedPlaylistId(keyword, "all"),
+      id: derivedPlaylistId(keyword, "all", order),
       title: `${keyword} · 搜索结果歌单`,
       artist: "Bilibili",
       artwork: tracks[0].artwork,
@@ -1006,20 +1077,21 @@ function buildDerivedPlaylistItems(keyword, tracks) {
       description: `关键字“${keyword}”的当前搜索结果`,
       sourceType: "derived",
       keyword,
+      searchOrder: order || undefined,
     });
   }
   return result;
 }
 
-async function fetchDerivedTracks(keyword, page) {
+async function fetchDerivedTracks(keyword, page, order = "") {
   const pageNumber = normalizePage(page);
-  const cacheKey = `${normalizeMatchText(keyword)}:${pageNumber}`;
+  const cacheKey = `${normalizeMatchText(keyword)}:${pageNumber}:${order}`;
   const cached = getTimedCache(derivedPlaylistCache, cacheKey);
   if (cached !== undefined) {
     return cached;
   }
 
-  const data = await fetchSearchData(keyword, pageNumber, "video");
+  const data = await fetchSearchData(keyword, pageNumber, "video", order);
   const rawItems = filterRawSearchResults(data.result);
   const tracks = dedupeMediaItems(
     rawItems.map(toMusicItem).filter(Boolean),
@@ -1162,9 +1234,9 @@ async function searchRealCollections(keyword, tracks, users) {
   return [...matched, ...related].slice(0, MAX_REAL_COLLECTION_RESULTS);
 }
 
-async function searchPlaylists(keyword, page) {
+async function searchPlaylists(keyword, page, order = "") {
   const pageNumber = normalizePage(page);
-  const derived = await fetchDerivedTracks(keyword, pageNumber);
+  const derived = await fetchDerivedTracks(keyword, pageNumber, order);
   let realCollections = [];
   if (pageNumber === 1) {
     let users = [];
@@ -1187,9 +1259,69 @@ async function searchPlaylists(keyword, page) {
     isEnd: !derived.hasMore,
     data: [
       ...realCollections,
-      ...buildDerivedPlaylistItems(keyword, derived.tracks),
+      ...buildDerivedPlaylistItems(keyword, derived.tracks, order),
     ],
   };
+}
+
+async function getRecommendPlaylistTags() {
+  const pinned = RECOMMEND_TAG_DEFINITIONS.filter((tag) => tag.pinned).map(
+    (tag) => ({
+      id: tag.id,
+      title: tag.title,
+    }),
+  );
+  const groups = new Map();
+  RECOMMEND_TAG_DEFINITIONS.filter((tag) => !tag.pinned).forEach((tag) => {
+    const title = tag.group || "推荐";
+    if (!groups.has(title)) {
+      groups.set(title, []);
+    }
+    groups.get(title).push({
+      id: tag.id,
+      title: tag.title,
+    });
+  });
+  return {
+    pinned,
+    data: [...groups.entries()].map(([title, data]) => ({
+      title,
+      data,
+    })),
+  };
+}
+
+async function getRecommendPlaylistsByTag(tag, page) {
+  const tagId = String(tag?.id || "").trim();
+  const definition =
+    RECOMMEND_TAG_DEFINITIONS.find((item) => item.id === tagId) ||
+    RECOMMEND_TAG_DEFINITIONS.find(
+      (item) => item.title === cleanText(tag?.title),
+    );
+  const resolved = definition || {
+    id: tagId || `custom:${normalizeMatchText(tag?.title)}`,
+    title: cleanText(tag?.title) || "推荐歌单",
+    query: cleanText(tag?.title) || "音乐",
+    order: "",
+  };
+  const pageNumber = normalizePage(page);
+  const cacheKey = `${resolved.id}:${pageNumber}`;
+  const cached = getTimedCache(recommendPlaylistCache, cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const result = await searchPlaylists(
+    resolved.query,
+    pageNumber,
+    resolved.order,
+  );
+  return setTimedCache(
+    recommendPlaylistCache,
+    cacheKey,
+    result,
+    RECOMMEND_CACHE_TTL,
+  );
 }
 
 async function getArtistWorks(artistItem, page, type) {
@@ -1889,7 +2021,7 @@ async function fetchPlaylistSourcePage(source, page) {
 }
 
 async function getDerivedPlaylistInfo(playlistItem, derived, page) {
-  const data = await fetchDerivedTracks(derived.keyword, page);
+  const data = await fetchDerivedTracks(derived.keyword, page, derived.order);
   const ownerMid =
     derived.ownerKey === "all"
       ? 0
@@ -1917,6 +2049,7 @@ async function getDerivedPlaylistInfo(playlistItem, derived, page) {
       worksNum: musicList.length,
       keyword: derived.keyword,
       derivedOwnerKey: derived.ownerKey,
+      searchOrder: derived.order || undefined,
     },
   };
 }
@@ -2224,6 +2357,8 @@ module.exports = {
   getTopLists,
   getTopListDetail,
   getMusicComments,
+  getRecommendPlaylistTags,
+  getRecommendPlaylistsByTag,
   __test: {
     buildDerivedPlaylistItems,
     cleanText,
